@@ -210,10 +210,12 @@ static void savecheckpoint(void)
 {
 	u8 checkpoint[SEED_LEN];
 	bool carry = 0;
+	u16 tempnum;
 	pthread_mutex_lock(&determseed_mutex);
 	for (int i = 0; i < SEED_LEN; i++) {
-		checkpoint[i] = determseed[i] - orig_determseed[i] - carry;
-		carry = checkpoint[i] > determseed[i];
+		tempnum = 0x100 + determseed[i] - orig_determseed[i] - carry;
+		checkpoint[i] = tempnum & 0xFF;
+		carry = (tempnum >> 8) == 0;
 	}
 	pthread_mutex_unlock(&determseed_mutex);
 
@@ -632,9 +634,11 @@ int main(int argc,char **argv)
 
 				// Apply checkpoint to determseed
 				bool carry = 0;
+				u16 tempnum;
 				for (int i = 0; i < SEED_LEN; i++) {
-					determseed[i] += checkpoint[i] + carry;
-					carry = determseed[i] < checkpoint[i];
+					tempnum = determseed[i] + checkpoint[i] + carry;
+					determseed[i] = tempnum & 0xFF;
+					carry = tempnum >> 8;
 				}
 			}
 		}
