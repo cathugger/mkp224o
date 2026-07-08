@@ -29,7 +29,12 @@
 
 #include "worker.h"
 
+#ifdef USE_CUDA
+#include "worker_cuda.h"
+#endif
+
 #include "likely.h"
+#include "statline.h"
 
 #ifndef _WIN32
 #define FSZ "%zu"
@@ -137,6 +142,9 @@ static void printhelp(FILE *out,const char *progname)
 #endif
 		"      --rawyaml         raw (unprefixed) public/secret keys for -y/-Y\n"
 		"                        (may be useful for tor controller API).\n"
+#ifdef USE_CUDA
+		"  -C                    disable GPU acceleration, use CPU threads only.\n"
+#endif
 		"  -h, --help, --usage   print help to stdout and quit.\n"
 		"  -V, --version         print version information to stdout and exit.\n"
 		,progname,progname);
@@ -212,8 +220,9 @@ static void savecheckpoint(void)
 	bool carry = 0;
 	pthread_mutex_lock(&determseed_mutex);
 	for (int i = 0; i < SEED_LEN; i++) {
+		bool new_carry = (u32)determseed[i] < (u32)orig_determseed[i] + (u32)carry;
 		checkpoint[i] = determseed[i] - orig_determseed[i] - carry;
-		carry = checkpoint[i] > determseed[i];
+		carry = new_carry;
 	}
 	pthread_mutex_unlock(&determseed_mutex);
 
@@ -280,6 +289,9 @@ int main(int argc,char **argv)
 	int deterministic = 0;
 #endif
 	int outfileoverwrite = 0;
+#ifdef USE_CUDA
+	int nogpuflag = 0;
+#endif
 	struct threadvec threads;
 #ifdef STATISTICS
 	struct statsvec stats;
@@ -383,6 +395,10 @@ int main(int argc,char **argv)
 			}
 			else if (*arg == 'q')
 				++quietflag;
+#ifdef USE_CUDA
+			else if (*arg == 'C')
+				nogpuflag = 1;
+#endif
 			else if (*arg == 'x')
 				fout = 0;
 			else if (*arg == 'v')
@@ -416,8 +432,14 @@ int main(int argc,char **argv)
 					e_additional();
 			}
 			else if (*arg == 'n') {
-				if (argc--)
-					numneedgenerate = (size_t)atoll(*argv++);
+				if (argc--) {
+					long long nv = atoll(*argv++);
+					if (nv < 0) {
+						fprintf(stderr,"number of keys must not be negative\n");
+						exit(1);
+					}
+					numneedgenerate = (size_t)nv;
+				}
 				else
 					e_additional();
 			}
@@ -605,9 +627,11 @@ int main(int argc,char **argv)
 		if (numthreads <= 0)
 			numthreads = 1;
 	}
+#ifndef USE_CUDA
 	if (!quietflag)
 		fprintf(stderr,"using %d %s\n",
 			numthreads,numthreads == 1 ? "thread" : "threads");
+#endif
 
 #ifdef PASSPHRASE
 	if (deterministic) {
@@ -633,8 +657,9 @@ int main(int argc,char **argv)
 				// Apply checkpoint to determseed
 				bool carry = 0;
 				for (int i = 0; i < SEED_LEN; i++) {
+					bool new_carry = (u32)determseed[i] + (u32)checkpoint[i] + (u32)carry > 0xFF;
 					determseed[i] += checkpoint[i] + carry;
-					carry = determseed[i] < checkpoint[i];
+					carry = new_carry;
 				}
 			}
 		}
@@ -643,6 +668,29 @@ int main(int argc,char **argv)
 
 	signal(SIGTERM,termhandler);
 	signal(SIGINT,termhandler);
+
+#ifdef USE_CUDA
+	int gpu_failed = 0;
+#ifdef PASSPHRASE
+	if (!deterministic)
+#endif
+	if (!nogpuflag) {
+		int gret = gpu_worker_launch(quietflag,reportdelay,realtimestats);
+		if (gret >= 0)
+			goto done;
+		gpu_failed = 1;
+		goto cpu_workers;
+	}
+cpu_workers:
+	if (!quietflag) {
+		if (gpu_failed)
+			fprintf(stderr,"no GPU found, using %d CPU %s\n",
+				numthreads,numthreads == 1 ? "thread" : "threads");
+		else
+			fprintf(stderr,"using %d %s\n",
+				numthreads,numthreads == 1 ? "thread" : "threads");
+	}
+#endif // USE_CUDA
 
 	VEC_INIT(threads);
 	VEC_ADDN(threads,numthreads);
@@ -767,12 +815,11 @@ int main(int argc,char **argv)
 			if (!ireporttime)
 				ireporttime = 1;
 
-			double calcpersec = (1000000.0 * sumcalc) / (inowtime - istarttime);
-			double succpersec = (1000000.0 * sumsuccess) / (inowtime - istarttime);
-			double restpersec = (1000000.0 * sumrestart) / (inowtime - istarttime);
-			fprintf(stderr,">calc/sec:%8lf, succ/sec:%8lf, rest/sec:%8lf, elapsed:%5.6lfsec\n",
-				calcpersec,succpersec,restpersec,
-				(inowtime - istarttime + elapsedoffset) / 1000000.0);
+			u64 _w = inowtime - istarttime;
+			double calcpersec = _w ? (1000000.0 * sumcalc) / _w : 0.0;
+			print_stats_line(stderr, calcpersec,
+			    inowtime - istarttime + elapsedoffset,
+			    (u64)keysgenerated);
 
 			if (realtimestats) {
 				for (int i = 0;i < numthreads;++i) {
@@ -811,6 +858,29 @@ int main(int argc,char **argv)
 
 	if (!quietflag)
 		fprintf(stderr," done.\n");
+
+#ifdef STATISTICS
+	{
+		clock_gettime(CLOCK_MONOTONIC,&nowtime);
+		inowtime = (1000000 * (u64)nowtime.tv_sec) + ((u64)nowtime.tv_nsec / 1000);
+		u64 sumcalc = 0,sumsuccess = 0,sumrestart = 0;
+		for (int i = 0;i < numthreads;++i) {
+			u32 newt,tdiff;
+			newt = VEC_BUF(stats,i).numcalc.v;
+			tdiff = newt - VEC_BUF(tstats,i).oldnumcalc;
+			sumcalc += VEC_BUF(tstats,i).numcalc + (u64)tdiff;
+			newt = VEC_BUF(stats,i).numsuccess.v;
+			tdiff = newt - VEC_BUF(tstats,i).oldnumsuccess;
+			sumsuccess += VEC_BUF(tstats,i).numsuccess + (u64)tdiff;
+			newt = VEC_BUF(stats,i).numrestart.v;
+			tdiff = newt - VEC_BUF(tstats,i).oldnumrestart;
+			sumrestart += VEC_BUF(tstats,i).numrestart + (u64)tdiff;
+		}
+		u64 elapsed = inowtime - istarttime + elapsedoffset;
+		double calcpersec = elapsed ? (1000000.0 * sumcalc) / elapsed : 0.0;
+		print_stats_line(stderr, calcpersec, elapsed, (u64)keysgenerated);
+	}
+#endif
 
 	if (yamloutput)
 		yamlout_clean();

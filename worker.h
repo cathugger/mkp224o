@@ -1,7 +1,9 @@
 
+#include <signal.h>
+
 extern pthread_mutex_t keysgenerated_mutex;
 extern volatile size_t keysgenerated;
-extern volatile int endwork;
+extern volatile sig_atomic_t endwork;
 
 extern int yamloutput;
 extern int yamlraw;
@@ -40,6 +42,7 @@ extern int pw_warnnear;
 extern void worker_init(void);
 
 extern char *makesname(void);
+extern void onionready(char *sname, const u8 *secret, const u8 *pubonion, int warnnear);
 extern size_t worker_batch_memuse(void);
 
 extern void *CRYPTO_NAMESPACE(worker_batch)(void *task);

@@ -1,0 +1,82 @@
+GPU ACCELERATION — TODO LIST
+mkp224o CUDA implementation
+============================
+
+STATUS: GPU hardware tested and working. RTX 3070 (sm_86), valid addresses confirmed.
+       Self-contained binary (static libcudart); runs on any machine with CPU fallback.
+
+
+REQUIRED BEFORE MERGE TO MASTER
+---------------------------------
+
+[x] First-run test on real GPU hardware
+    - RTX 3070 (sm_86, 46 SMs, 7833 MB); batchnum=512 auto-selected
+    - Valid v3 onion addresses produced and confirmed correct format
+
+[x] Fix ring buffer overflow — FIXED
+    - Kernel now spins on done[slot]==0 before writing (backpressure)
+    - Spin also checks cuda_endwork to avoid deadlock on stop signal
+    - Ring size increased from 1024 to 4096 to reduce spin frequency
+
+[x] Self-contained binary — no runtime CUDA dependency
+    - Linked with -cudart static; libcudart baked into binary at build time
+    - Binary runs on machines without a GPU (falls back to CPU threads silently)
+    - configure auto-detects nvcc in PATH / /usr/local/cuda/bin (default=auto)
+    - No --enable-cuda flag required; explicit flag still supported
+
+[x] CPU fallback UX
+    - Prints "no GPU found, using N CPU threads" as a single combined line
+    - -C flag added to force CPU-only mode in CUDA builds
+    - Final stats line printed on CPU exit when -n flag is used (matches GPU)
+
+[x] Verify secret key format is Tor-compatible
+    - CPU uses SHA-512(seed) to derive sk[0..63] (proper ed25519 expansion)
+    - GPU uses random[0..63] + clamp (sk[32..63] are random, not SHA-512 derived)
+    - sk[32..63] is used as signing nonce material; random bytes are secure
+    - sk->pk PASS confirmed for GPU keys with verify_key.py (pure Python ed25519)
+    - Root cause fixed: fe_invert_cuda had wrong addition chain (computed z^(2^255-1)
+      instead of z^(2^255-21)), making every GPU public key cryptographically wrong
+    - Fix: rewrote fe_invert_cuda as direct port of ref10/pow225521.h
+
+
+KNOWN LIMITATIONS (deferred, document in README)
+-------------------------------------------------
+
+[x] numwords > 1 — IMPLEMENTED
+    - shiftpk_cuda added; multi-word check loop in kernel matches CPU behavior
+    - filter_bits populated in upload_filters() for both INTFILTER and BINFILTER
+
+[ ] PASSPHRASE / deterministic mode is CPU-only
+    - Strict ordering requirement incompatible with GPU parallelism
+    - Currently: --passphrase silently uses CPU regardless of --enable-cuda
+    - No fix planned; this is by design
+
+[x] GPU throughput statistics — IMPLEMENTED
+    - Block-level atomicAdd to mapped pinned h_numcalc in kernel (184 atomics/batch)
+    - Drain thread reports calc/sec and succ/sec on same schedule as CPU -s flag
+    - keysgenerated counts every found key (shown as "found:"), independent
+      of the -n quota which only governs the early-out and stop condition
+    - Tested: ~850M calc/sec on RTX 3070, succ/sec correct for testte prefix
+
+
+NICE TO HAVE
+------------
+
+[ ] Multi-GPU support
+    - Current: always uses device 0
+    - Fix: loop over cudaGetDeviceCount(), launch one kernel per device,
+      one drain thread per device
+
+[ ] Reload starting points after epoch
+    - Current: each thread has one fixed starting ge_p3 computed at launch;
+      counter advances indefinitely from there
+    - If counter wraps the scalar group order (~2^252), points repeat
+    - In practice ~2^252 / (94208 threads * 8 steps/iter) iterations before
+      wrap = astronomically large; not a real concern
+
+[ ] cudaDeviceReset on unclean exit
+    - SIGKILL or crash leaves GPU in bad state until process exits
+    - Minor: OS reclaims GPU resources on process exit anyway
+
+[ ] Test with --with-cuda-arch manual override
+    - Cross-compilation path (build on machine without GPU) not tested
